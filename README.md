@@ -2,13 +2,196 @@
 
 An NGINX reverse proxy for AICC's OpenAI-compatible LLM endpoint. Each client supplies its own AICC API key as a Bearer token; the proxy forwards it without substituting a server key. Model availability and authorization remain controlled by AICC.
 
-| Client request | AICC request |
-| --- | --- |
-| `/v1/chat/completions` | `/pegaai/v1/chat/completions` |
-| `/v1/models` | `/pegaai/v1/models` |
+| Client request                              | AICC request                                |
+| ------------------------------------------- | ------------------------------------------- |
+| `/v1/chat/completions`                    | `/pegaai/v1/chat/completions`             |
+| `/v1/models`                              | `/pegaai/v1/models`                       |
 | `/maas/api/v1/model-status/public/models` | `/maas/api/v1/model-status/public/models` |
 
 All paths below `/v1/` and the exact model-status path are forwarded, including query strings. Streaming responses are not buffered. Request bodies are streamed to AICC instead of being spooled to disk, so large chat requests (for example with many tool definitions) do not depend on NGINX's temporary-file directory. Other paths return 404. The model-status endpoint returns AICC's public listing, which may include non-LLM models and does not guarantee access to each model. The supplied model JSON files are snapshots, not live model lists; this proxy does not serve them. TTS, image, embedding and other separate endpoints are not included.
+
+## Use the API from a project
+
+Treat the tunnel as an OpenAI-compatible endpoint. Your application chooses the tunnel URL, sends its own AICC API key, and uses the model ID returned by AICC.
+
+Set the API base URL to one of these values:
+
+| Where the client runs           | Base URL                                      |
+| ------------------------------- | --------------------------------------------- |
+| On the proxy host               | `http://127.0.0.1:4714/v1`                  |
+| On an approved LAN client       | `http://10.176.2.139:4714/v1`               |
+| Through an approved HTTPS proxy | `https://your-approved-hostname.example/v1` |
+
+Use the base URL exactly as shown. Do not add `/pegaai`; the tunnel adds that upstream path. A LAN URL uses plaintext HTTP, so use it only when company policy permits it. Prefer HTTPS for any remote client.
+
+### 1. Store configuration outside your source code
+
+Use environment variables or your project's secret manager. Do not commit the AICC key, put it in a frontend bundle, or log it.
+
+Bash:
+
+```bash
+export AICC_BASE_URL='http://127.0.0.1:4714/v1'
+export AICC_API_KEY='replace-with-your-own-aicc-key'
+export AICC_MODEL='replace-with-an-authorized-model-id'
+```
+
+PowerShell:
+
+```powershell
+$env:AICC_BASE_URL = 'http://127.0.0.1:4714/v1'
+$env:AICC_API_KEY = 'replace-with-your-own-aicc-key'
+$env:AICC_MODEL = 'replace-with-an-authorized-model-id'
+```
+
+Replace the localhost URL with the LAN or HTTPS base URL when the client runs elsewhere. Each user or service should use the AICC key assigned to it.
+
+### 2. List models authorized for your key
+
+The `/v1/models` response is the authoritative list for the key making the request. The model JSON files in `.dev-files/` are snapshots and may be stale.
+
+```bash
+curl --noproxy '*' --fail-with-body \
+  -H "Authorization: Bearer ${AICC_API_KEY}" \
+  "${AICC_BASE_URL}/models"
+```
+
+On a remote client, remove `--noproxy '*'` if it is not needed for your network. Copy an `id` from the response into `AICC_MODEL`.
+
+### 3. Send a non-streaming chat request
+
+This is the smallest request that uses the OpenAI-compatible chat-completions endpoint:
+
+```bash
+curl --fail-with-body \
+  -H "Authorization: Bearer ${AICC_API_KEY}" \
+  -H 'Content-Type: application/json' \
+  -d "{\"model\":\"${AICC_MODEL}\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}" \
+  "${AICC_BASE_URL}/chat/completions"
+```
+
+The response normally contains the answer in `choices[0].message.content`.
+
+### Python with the OpenAI SDK
+
+Install the OpenAI Python SDK in your project, then point it at the tunnel:
+
+```bash
+pip install openai
+```
+
+```python
+import os
+
+from openai import OpenAI
+
+client = OpenAI(
+    base_url=os.environ["AICC_BASE_URL"],
+    api_key=os.environ["AICC_API_KEY"],
+)
+
+completion = client.chat.completions.create(
+    model=os.environ["AICC_MODEL"],
+    messages=[
+        {"role": "system", "content": "Answer briefly and accurately."},
+        {"role": "user", "content": "Hello"},
+    ],
+)
+
+print(completion.choices[0].message.content)
+```
+
+For a streaming response, keep the same client and consume each chunk as it arrives:
+
+```python
+stream = client.chat.completions.create(
+    model=os.environ["AICC_MODEL"],
+    messages=[{"role": "user", "content": "Explain this project in one paragraph."}],
+    stream=True,
+)
+
+for chunk in stream:
+    text = chunk.choices[0].delta.content
+    if text:
+        print(text, end="", flush=True)
+```
+
+### Node.js with the OpenAI SDK
+
+Install the OpenAI package in your project:
+
+```bash
+npm install openai
+```
+
+```javascript
+import OpenAI from "openai";
+
+const client = new OpenAI({
+  baseURL: process.env.AICC_BASE_URL,
+  apiKey: process.env.AICC_API_KEY,
+});
+
+const completion = await client.chat.completions.create({
+  model: process.env.AICC_MODEL,
+  messages: [
+    { role: "system", content: "Answer briefly and accurately." },
+    { role: "user", content: "Hello" },
+  ],
+});
+
+console.log(completion.choices[0].message.content);
+```
+
+Streaming uses the same client:
+
+```javascript
+const stream = await client.chat.completions.create({
+  model: process.env.AICC_MODEL,
+  messages: [{ role: "user", content: "Explain this project in one paragraph." }],
+  stream: true,
+});
+
+for await (const chunk of stream) {
+  process.stdout.write(chunk.choices[0]?.delta?.content ?? "");
+}
+```
+
+### Use another OpenAI-compatible client
+
+Configure the client with these values:
+
+| Setting      | Value                                          |
+| ------------ | ---------------------------------------------- |
+| API base URL | The tunnel base URL ending in `/v1`          |
+| API key      | Your own AICC API key                          |
+| Model        | An authorized model `id` from `/v1/models` |
+| Endpoint     | `/chat/completions`                          |
+
+The client must retain streaming responses and must send `Authorization: Bearer <key>`. The tunnel preserves the token and forwards it to AICC.
+
+### Browser applications
+
+Do not put `AICC_API_KEY` in browser JavaScript. Browsers cannot keep the key secret, and the tunnel does not provide browser-session authentication.
+
+For a web application, call the tunnel from a trusted backend. The browser calls your backend, and the backend reads the AICC key from its environment:
+
+```text
+Browser -> your backend -> tunnel -> AICC
+```
+
+Protect that backend with your application's authentication, authorization, rate limits, and input limits. Use HTTPS between the browser, backend, tunnel, and clients. Keep the AICC key and prompts out of application logs.
+
+### Common integration errors
+
+| Symptom                                | Likely cause                                                                     | Action                                                                                  |
+| -------------------------------------- | -------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| `401` or `403` from AICC           | Invalid key or the key cannot use the selected model                             | Test `/v1/models` and choose an authorized model ID                                   |
+| `403` at the tunnel                  | The `Host` or `Origin` header is not allowed                                 | Use the configured client URL and update the maps when the HTTPS hostname changes       |
+| `404`                                | The path is not under `/v1/`, or it is an unsupported separate endpoint        | Use `${AICC_BASE_URL}/chat/completions` or `${AICC_BASE_URL}/models`                |
+| Connection error                       | The proxy is stopped, the client cannot reach port 4714, or a firewall blocks it | Run `deploy/status.sh` on the host and check the approved network route               |
+| TLS error from the proxy to AICC       | The Ubuntu CA trust store does not trust the upstream certificate                | Install the approved organization CA and keep upstream certificate verification enabled |
+| Response arrives only after completion | The client or an intermediate proxy is buffering the stream                      | Verify that every proxy disables response buffering and consume an SSE stream           |
 
 ## Security
 
