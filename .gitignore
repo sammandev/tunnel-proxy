@@ -1,3 +1,4 @@
 .dev-files
 .tests
 /tests/
+docs/*

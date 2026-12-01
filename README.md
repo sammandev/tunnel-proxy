@@ -1,14 +1,20 @@
 # PegaAI tunnel
 
-An NGINX reverse proxy for AICC's OpenAI-compatible LLM endpoint. Each client supplies its own AICC API key as a Bearer token; the proxy forwards it without substituting a server key. Model availability and authorization remain controlled by AICC.
+An NGINX reverse proxy for AICC's OpenAI-compatible LLM endpoint and approved service endpoints. Each client supplies its own AICC API key as a Bearer token; the proxy forwards it without substituting a server key. Model availability and authorization remain controlled by AICC.
 
-| Client request                              | AICC request                                |
-| ------------------------------------------- | ------------------------------------------- |
-| `/v1/chat/completions`                    | `/pegaai/v1/chat/completions`             |
-| `/v1/models`                              | `/pegaai/v1/models`                       |
+| Client request                            | AICC request                              |
+| ----------------------------------------- | ----------------------------------------- |
+| `/v1/...`                                 | `/pegaai/v1/...`                          |
+| `/ocr/v1` or `/ocr/v1/...`                | Same path as the client request           |
+| `/pii/v1` or `/pii/v1/...`                | Same path as the client request           |
+| `/image/v1` or `/image/v1/...`            | Same path as the client request           |
+| `/asr/v1` or `/asr/v1/...`                | Same path as the client request           |
+| `/decision/v1` or `/decision/v1/...`      | Same path as the client request           |
+| `/embedding` or `/embedding/...`          | Same path as the client request           |
+| `/reranker` or `/reranker/...`            | Same path as the client request           |
 | `/maas/api/v1/model-status/public/models` | `/maas/api/v1/model-status/public/models` |
 
-All paths below `/v1/` and the exact model-status path are forwarded, including query strings. Streaming responses are not buffered. Request bodies are streamed to AICC instead of being spooled to disk, so large chat requests (for example with many tool definitions) do not depend on NGINX's temporary-file directory. Other paths return 404. The model-status endpoint returns AICC's public listing, which may include non-LLM models and does not guarantee access to each model. The supplied model JSON files are snapshots, not live model lists; this proxy does not serve them. TTS, image, embedding and other separate endpoints are not included.
+All paths below `/v1/`, the exact model-status path, and the listed direct service families are forwarded, including query strings. The direct service routes accept both their exact base path and descendants. Streaming responses are not buffered. Request bodies are streamed to AICC instead of being spooled to disk, so large requests (for example chat messages with many tool definitions) do not depend on NGINX's temporary-file directory. Paths outside this allowlist return 404. The model-status endpoint returns AICC's public listing, which may include non-LLM models and does not guarantee access to each model. The supplied model JSON files are snapshots, not live model lists; this proxy does not serve them.
 
 ## Use the API from a project
 
@@ -16,13 +22,129 @@ Treat the tunnel as an OpenAI-compatible endpoint. Your application chooses the 
 
 Set the API base URL to one of these values:
 
-| Where the client runs           | Base URL                                      |
-| ------------------------------- | --------------------------------------------- |
+| Where the client runs           | Base URL                                    |
+| ------------------------------- | ------------------------------------------- |
 | On the proxy host               | `http://127.0.0.1:4714/v1`                  |
 | On an approved LAN client       | `http://10.176.2.139:4714/v1`               |
 | Through an approved HTTPS proxy | `https://your-approved-hostname.example/v1` |
 
-Use the base URL exactly as shown. Do not add `/pegaai`; the tunnel adds that upstream path. A LAN URL uses plaintext HTTP, so use it only when company policy permits it. Prefer HTTPS for any remote client.
+For the OpenAI-compatible API, use the base URL exactly as shown. Do not add `/pegaai`; the tunnel adds that upstream path. A LAN URL uses plaintext HTTP, so use it only when company policy permits it. Prefer HTTPS for any remote client.
+
+The direct service endpoints keep their AICC paths. Use `http://127.0.0.1:4714/<service>` as the base and append the operation path documented by AICC. Use a LAN or approved HTTPS origin in place of `127.0.0.1:4714` when appropriate. Query strings, request bodies, and `Authorization` are preserved while responses are streamed through the tunnel.
+
+### Endpoint request examples
+
+Set the tunnel origin and your own AICC key before using the examples:
+
+```bash
+export TUNNEL_ORIGIN='http://127.0.0.1:4714'
+export AICC_API_KEY='replace-with-your-own-aicc-key'
+```
+
+For the direct services, the local model-status snapshot identifies the base paths and supported modalities, but it does not contain the operation-specific request schemas. Replace `RESOURCE_PATH` with the operation from the AICC service user guide. Omit it when that guide defines the exact base path as the operation. Replace each request file with a payload matching that guide.
+
+#### PegaAI chat completions
+
+```bash
+curl --fail-with-body \
+  -H "Authorization: Bearer ${AICC_API_KEY}" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"Pega-Chat","messages":[{"role":"user","content":"Hello"}]}' \
+  "${TUNNEL_ORIGIN}/v1/chat/completions"
+```
+
+#### OCR
+
+OCR accepts text or image input and returns text. Send the JSON or multipart payload required by the selected OCR operation:
+
+```bash
+curl --fail-with-body \
+  -X POST \
+  -H "Authorization: Bearer ${AICC_API_KEY}" \
+  -H 'Content-Type: application/json' \
+  --data-binary @ocr-request.json \
+  "${TUNNEL_ORIGIN}/ocr/v1/RESOURCE_PATH"
+```
+
+#### PII filtering
+
+PII filtering accepts text and returns text with detected private data filtered or masked:
+
+```bash
+curl --fail-with-body \
+  -X POST \
+  -H "Authorization: Bearer ${AICC_API_KEY}" \
+  -H 'Content-Type: application/json' \
+  --data-binary @pii-request.json \
+  "${TUNNEL_ORIGIN}/pii/v1/RESOURCE_PATH"
+```
+
+#### Image generation
+
+The image service accepts text and returns image output:
+
+```bash
+curl --fail-with-body \
+  -X POST \
+  -H "Authorization: Bearer ${AICC_API_KEY}" \
+  -H 'Content-Type: application/json' \
+  --data-binary @image-request.json \
+  "${TUNNEL_ORIGIN}/image/v1/RESOURCE_PATH"
+```
+
+#### Automatic speech recognition
+
+The ASR service accepts audio and returns text. If the selected operation uses multipart upload, adapt the example as follows and use the field names from its user guide:
+
+```bash
+curl --fail-with-body \
+  -X POST \
+  -H "Authorization: Bearer ${AICC_API_KEY}" \
+  -F 'file=@sample.wav' \
+  -F 'RESOURCE_FIELD=RESOURCE_VALUE' \
+  "${TUNNEL_ORIGIN}/asr/v1/RESOURCE_PATH"
+```
+
+#### Decision model
+
+The decision service accepts text and returns text:
+
+```bash
+curl --fail-with-body \
+  -X POST \
+  -H "Authorization: Bearer ${AICC_API_KEY}" \
+  -H 'Content-Type: application/json' \
+  --data-binary @decision-request.json \
+  "${TUNNEL_ORIGIN}/decision/v1/RESOURCE_PATH"
+```
+
+#### Embedding
+
+The embedding service accepts text or image input:
+
+```bash
+curl --fail-with-body \
+  -X POST \
+  -H "Authorization: Bearer ${AICC_API_KEY}" \
+  -H 'Content-Type: application/json' \
+  --data-binary @embedding-request.json \
+  "${TUNNEL_ORIGIN}/embedding"
+```
+
+#### Reranking
+
+The reranker accepts text or image candidates and returns a relevance ranking:
+
+```bash
+curl --fail-with-body \
+  -X POST \
+  -H "Authorization: Bearer ${AICC_API_KEY}" \
+  -H 'Content-Type: application/json' \
+  --data-binary @reranker-request.json \
+  "${TUNNEL_ORIGIN}/reranker"
+```
+
+For an operation-specific embedding or reranker route, append `/RESOURCE_PATH` to the final URL. Confirm the resource path, body fields, supported encodings, and model name in the AICC user guide before sending sensitive data.
 
 ### 1. Store configuration outside your source code
 
@@ -161,12 +283,12 @@ for await (const chunk of stream) {
 
 Configure the client with these values:
 
-| Setting      | Value                                          |
-| ------------ | ---------------------------------------------- |
-| API base URL | The tunnel base URL ending in `/v1`          |
-| API key      | Your own AICC API key                          |
+| Setting      | Value                                      |
+| ------------ | ------------------------------------------ |
+| API base URL | The tunnel base URL ending in `/v1`        |
+| API key      | Your own AICC API key                      |
 | Model        | An authorized model `id` from `/v1/models` |
-| Endpoint     | `/chat/completions`                          |
+| Endpoint     | `/chat/completions`                        |
 
 The client must retain streaming responses and must send `Authorization: Bearer <key>`. The tunnel preserves the token and forwards it to AICC.
 
@@ -186,10 +308,10 @@ Protect that backend with your application's authentication, authorization, rate
 
 | Symptom                                | Likely cause                                                                     | Action                                                                                  |
 | -------------------------------------- | -------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| `401` or `403` from AICC           | Invalid key or the key cannot use the selected model                             | Test `/v1/models` and choose an authorized model ID                                   |
-| `403` at the tunnel                  | The `Host` or `Origin` header is not allowed                                 | Use the configured client URL and update the maps when the HTTPS hostname changes       |
-| `404`                                | The path is not under `/v1/`, or it is an unsupported separate endpoint        | Use `${AICC_BASE_URL}/chat/completions` or `${AICC_BASE_URL}/models`                |
-| Connection error                       | The proxy is stopped, the client cannot reach port 4714, or a firewall blocks it | Run `deploy/status.sh` on the host and check the approved network route               |
+| `401` or `403` from AICC               | Invalid key or the key cannot use the selected model                             | Test `/v1/models` and choose an authorized model ID                                     |
+| `403` at the tunnel                    | The `Host` or `Origin` header is not allowed                                     | Use the configured client URL and update the maps when the HTTPS hostname changes       |
+| `404`                                  | The path is outside the documented endpoint allowlist                            | Use `/v1/...` or one of the listed direct service route families                        |
+| Connection error                       | The proxy is stopped, the client cannot reach port 4714, or a firewall blocks it | Run `deploy/status.sh` on the host and check the approved network route                 |
 | TLS error from the proxy to AICC       | The Ubuntu CA trust store does not trust the upstream certificate                | Install the approved organization CA and keep upstream certificate verification enabled |
 | Response arrives only after completion | The client or an intermediate proxy is buffering the stream                      | Verify that every proxy disables response buffering and consume an SSE stream           |
 
@@ -300,7 +422,7 @@ An HTTP 404 means the tunnel rejected the unconfigured path; connection errors i
 
 ## Enable HTTPS for remote clients
 
-Obtain an approved hostname, certificate and private key, and confirm the permitted client IP ranges and firewall rules. Remove the plaintext LAN listener so clients cannot bypass HTTPS. If an existing HTTPS proxy is already in use, route its `/v1/` requests and the exact `/maas/api/v1/model-status/public/models` path to `http://127.0.0.1:4714` without changing the paths, and disable response buffering for streaming. Preserve the client `Authorization` header and restrict access at that proxy. Update the `Host` and `Origin` maps to match the trusted HTTPS endpoint and the headers sent by the proxy.
+Obtain an approved hostname, certificate and private key, and confirm the permitted client IP ranges and firewall rules. Remove the plaintext LAN listener so clients cannot bypass HTTPS. If an existing HTTPS proxy is already in use, route `/v1/`, the seven direct service route families, and the exact `/maas/api/v1/model-status/public/models` path to `http://127.0.0.1:4714` without changing the paths, and disable response buffering for streaming. Preserve the client `Authorization` header and restrict access at that proxy. Update the `Host` and `Origin` maps to match the trusted HTTPS endpoint and the headers sent by the proxy.
 
 Alternatively, edit the `server` block in `/etc/tunnel-proxy/nginx.conf`: replace the LAN `listen` directive with the following, substituting your actual paths and approved CIDR. Keep the loopback listener if local access is needed and update the `Host` and `Origin` maps for the HTTPS hostname and port.
 
