@@ -14,7 +14,7 @@ An NGINX reverse proxy for AICC's OpenAI-compatible LLM endpoint and approved se
 | `/reranker` or `/reranker/...`            | Same path as the client request           |
 | `/maas/api/v1/model-status/public/models` | `/maas/api/v1/model-status/public/models` |
 
-All paths below `/v1/`, the exact model-status path, and the listed direct service families are forwarded, including query strings. The direct service routes accept both their exact base path and descendants. Streaming responses are not buffered. Request bodies are streamed to AICC instead of being spooled to disk, so large requests (for example chat messages with many tool definitions) do not depend on NGINX's temporary-file directory. Paths outside this allowlist return 404. The model-status endpoint returns AICC's public listing, which may include non-LLM models and does not guarantee access to each model. The supplied model JSON files are snapshots, not live model lists; this proxy does not serve them.
+All paths below `/v1/`, the exact model-status path, and the listed direct service families are forwarded, including query strings. The direct service route families accept both their exact base path and descendants. Route allowlisting does not make every path a valid AICC operation: for example, use `/ocr/v1/chat/completions`, not the `/ocr/v1` base alone. Streaming responses are not buffered. Request bodies are streamed to AICC instead of being spooled to disk, so large requests (for example chat messages with many tool definitions) do not depend on NGINX's temporary-file directory. The proxy limit is 32 MiB per request. Paths outside this allowlist return 404. The model-status endpoint returns AICC's public listing, which may include non-LLM models and does not guarantee access to each model. The supplied model JSON files are snapshots, not live model lists; this proxy does not serve them.
 
 ## Use the API from a project
 
@@ -41,110 +41,278 @@ export TUNNEL_ORIGIN='http://127.0.0.1:4714'
 export AICC_API_KEY='replace-with-your-own-aicc-key'
 ```
 
-For the direct services, the local model-status snapshot identifies the base paths and supported modalities, but it does not contain the operation-specific request schemas. Replace `RESOURCE_PATH` with the operation from the AICC service user guide. Omit it when that guide defines the exact base path as the operation. Replace each request file with a payload matching that guide.
+The examples for PegaAI, OCR, PII, image, ASR, embedding, and reranker below were verified through the tunnel on 2026-12-01. The tunnel also permits the decision route family, but the AICC deployment returned `404` for its base path and the tested OpenAI-style operation paths; use the AICC decision user guide to confirm a currently deployed operation before integrating it.
 
 #### PegaAI chat completions
+
+PegaAI uses the OpenAI Chat Completions operation and the `Pega-Chat` model:
 
 ```bash
 curl --fail-with-body \
   -H "Authorization: Bearer ${AICC_API_KEY}" \
   -H 'Content-Type: application/json' \
-  -d '{"model":"Pega-Chat","messages":[{"role":"user","content":"Hello"}]}' \
+  -d '{"model":"Pega-Chat","messages":[{"role":"user","content":"Hello"}],"temperature":0.0}' \
   "${TUNNEL_ORIGIN}/v1/chat/completions"
+```
+
+The final answer is in `choices[0].message.content`. A thinking-model response may also contain `choices[0].message.reasoning`.
+
+Example JSON response:
+
+```json
+{
+  "id": "chatcmpl-2fbd8f9a",
+  "object": "chat.completion",
+  "created": 1796109200,
+  "model": "Pega-Chat",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Hello",
+        "reasoning": null
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 8,
+    "completion_tokens": 1,
+    "total_tokens": 9
+  }
+}
 ```
 
 #### OCR
 
-OCR accepts text or image input and returns text. Send the JSON or multipart payload required by the selected OCR operation:
+OCR uses the OpenAI Chat Completions operation with a base64 image and the `deepseek-ai/DeepSeek-OCR-2` model. Create `ocr-request.json` with this shape, replacing `REPLACE_WITH_BASE64_IMAGE` with the image bytes encoded as base64:
+
+```json
+{
+  "model": "deepseek-ai/DeepSeek-OCR-2",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "image_url",
+          "image_url": {
+            "url": "data:image/png;base64,REPLACE_WITH_BASE64_IMAGE"
+          }
+        },
+        {
+          "type": "text",
+          "text": "Free OCR."
+        }
+      ]
+    }
+  ],
+  "temperature": 0.0
+}
+```
 
 ```bash
 curl --fail-with-body \
-  -X POST \
   -H "Authorization: Bearer ${AICC_API_KEY}" \
   -H 'Content-Type: application/json' \
   --data-binary @ocr-request.json \
-  "${TUNNEL_ORIGIN}/ocr/v1/RESOURCE_PATH"
+  "${TUNNEL_ORIGIN}/ocr/v1/chat/completions"
 ```
 
-#### PII filtering
+The extracted text is in `choices[0].message.content`. The AICC best-practice guide recommends the literal prompt `Free OCR.` and notes that OCR preserves Markdown tables when the source contains tabular data.
 
-PII filtering accepts text and returns text with detected private data filtered or masked:
+Example JSON response:
 
-```bash
-curl --fail-with-body \
-  -X POST \
-  -H "Authorization: Bearer ${AICC_API_KEY}" \
-  -H 'Content-Type: application/json' \
-  --data-binary @pii-request.json \
-  "${TUNNEL_ORIGIN}/pii/v1/RESOURCE_PATH"
+```json
+{
+  "id": "chatcmpl-ocr-2fbd8f9a",
+  "object": "chat.completion",
+  "created": 1796109201,
+  "model": "deepseek-ai/DeepSeek-OCR-2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "# Graphics Processor\nGPU Name: GB203\nGPU Variant: GB203-300-A1\n"
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 512,
+    "completion_tokens": 24,
+    "total_tokens": 536
+  }
+}
 ```
 
 #### Image generation
 
-The image service accepts text and returns image output:
+Image generation uses the OpenAI Images operation. The model field is `default`, and the vLLM-specific fields are sent directly in the JSON body:
 
 ```bash
 curl --fail-with-body \
-  -X POST \
   -H "Authorization: Bearer ${AICC_API_KEY}" \
   -H 'Content-Type: application/json' \
-  --data-binary @image-request.json \
-  "${TUNNEL_ORIGIN}/image/v1/RESOURCE_PATH"
+  -d '{"model":"default","prompt":"a serene lake with mountains in the background","n":1,"size":"1024x1024","num_inference_steps":12,"true_cfg_scale":4.0,"seed":42,"response_format":"b64_json"}' \
+  "${TUNNEL_ORIGIN}/image/v1/images/generations"
 ```
+
+The base64 PNG is in `data[0].b64_json`. The documented OpenAI SDK equivalent passes `num_inference_steps`, `true_cfg_scale`, and `seed` through `extra_body`. Supported response format is `b64_json`.
+
+Example JSON response:
+
+```json
+{
+  "created": 1796109202,
+  "data": [
+    {
+      "b64_json": "<base64-encoded PNG bytes>"
+    }
+  ]
+}
+```
+
+`b64_json` is a very large value in a real response. Decode the value as base64 and write the resulting bytes to a `.png` file.
 
 #### Automatic speech recognition
 
-The ASR service accepts audio and returns text. If the selected operation uses multipart upload, adapt the example as follows and use the field names from its user guide:
+ASR uses multipart upload and the `Qwen/Qwen3-ASR-1.7B` model. Do not base64-encode audio into a chat request; the best-practice guide states that oversized encoded audio can exceed the encoder cache and return HTTP 400.
 
 ```bash
 curl --fail-with-body \
-  -X POST \
   -H "Authorization: Bearer ${AICC_API_KEY}" \
-  -F 'file=@sample.wav' \
-  -F 'RESOURCE_FIELD=RESOURCE_VALUE' \
-  "${TUNNEL_ORIGIN}/asr/v1/RESOURCE_PATH"
+  -F 'file=@audio.mp3' \
+  -F 'model=Qwen/Qwen3-ASR-1.7B' \
+  -F 'language=zh' \
+  -F 'response_format=json' \
+  "${TUNNEL_ORIGIN}/asr/v1/audio/transcriptions"
 ```
+
+The transcription is in `text` for a JSON response. The guide lists MP3, WAV, and M4A input and `json`, `text`, `srt`, or `vtt` response formats.
+
+Example JSON response:
+
+```json
+{
+  "text": "討論第一案，請各位代表翻開總頁碼第四頁。"
+}
+```
+
+#### PII filtering
+
+PII filtering uses `POST /pii/v1/anonymize` with a required JSON `text` field:
+
+```bash
+curl --fail-with-body \
+  -H "Authorization: Bearer ${AICC_API_KEY}" \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"Contact me at test@example.com after 2026-12-01."}' \
+  "${TUNNEL_ORIGIN}/pii/v1/anonymize"
+```
+
+A successful response contains `redacted_text`. The detected categories and exact masking behavior depend on the deployed `openai/privacy-filter` model.
+
+Example JSON response:
+
+```json
+{
+  "redacted_text": "Contact me at [EMAIL] after 2026-12-01."
+}
+```
+
+Some deployments may leave values unchanged when the active policy does not classify them as private data.
 
 #### Decision model
 
-The decision service accepts text and returns text:
+The model-status snapshot identifies `vllm-sr/d3-flash` with alias `Pega-Decision`, and the tunnel correctly forwards the `/decision/v1/...` route family. During the authenticated verification, the base path and common `/chat/completions`, `/responses`, and `/predict` operations returned upstream `404`. The repository therefore does not claim an operation path or payload for this service. Confirm the deployed AICC operation before sending a production request.
 
-```bash
-curl --fail-with-body \
-  -X POST \
-  -H "Authorization: Bearer ${AICC_API_KEY}" \
-  -H 'Content-Type: application/json' \
-  --data-binary @decision-request.json \
-  "${TUNNEL_ORIGIN}/decision/v1/RESOURCE_PATH"
+Example response for the tested `POST /decision/v1/chat/completions` path:
+
+```json
+{
+  "detail": "Not Found"
+}
 ```
+
+This `404` matched a direct request to AICC, so it describes upstream operation availability rather than a tunnel-routing failure.
 
 #### Embedding
 
-The embedding service accepts text or image input:
+Embedding uses the OpenAI-compatible operation `POST /embedding/v1/embeddings` and the `Qwen/Qwen3-VL-Embedding-8B` model:
 
 ```bash
 curl --fail-with-body \
-  -X POST \
   -H "Authorization: Bearer ${AICC_API_KEY}" \
   -H 'Content-Type: application/json' \
-  --data-binary @embedding-request.json \
-  "${TUNNEL_ORIGIN}/embedding"
+  -d '{"model":"Qwen/Qwen3-VL-Embedding-8B","input":"Text to embed"}' \
+  "${TUNNEL_ORIGIN}/embedding/v1/embeddings"
 ```
+
+The response follows the OpenAI embedding shape. The vector for the first input is in `data[0].embedding`.
+
+Example JSON response:
+
+```json
+{
+  "id": "embd-c7e294b4-53f1-9fe5-a184-9290554caa56",
+  "object": "list",
+  "created": 1796109203,
+  "model": "Qwen/Qwen3-VL-Embedding-8B",
+  "data": [
+    {
+      "object": "embedding",
+      "index": 0,
+      "embedding": [
+        0.0123,
+        -0.0456,
+        0.0789
+      ]
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 3,
+    "total_tokens": 3
+  }
+}
+```
+
+The `embedding` array above is shortened for readability. A real response contains the full floating-point vector for the model.
 
 #### Reranking
 
-The reranker accepts text or image candidates and returns a relevance ranking:
+Reranking uses `POST /reranker/rerank` and the `Qwen/Qwen3-VL-Reranker-8B` model:
 
 ```bash
 curl --fail-with-body \
-  -X POST \
   -H "Authorization: Bearer ${AICC_API_KEY}" \
   -H 'Content-Type: application/json' \
-  --data-binary @reranker-request.json \
-  "${TUNNEL_ORIGIN}/reranker"
+  -d '{"model":"Qwen/Qwen3-VL-Reranker-8B","query":"Which passage discusses tunnel access?","documents":["The tunnel preserves the Authorization header.","A meeting is scheduled tomorrow."]}' \
+  "${TUNNEL_ORIGIN}/reranker/rerank"
 ```
 
-For an operation-specific embedding or reranker route, append `/RESOURCE_PATH` to the final URL. Confirm the resource path, body fields, supported encodings, and model name in the AICC user guide before sending sensitive data.
+The response contains ranked entries in `results`, including each document index and relevance score.
+
+Example JSON response:
+
+```json
+{
+  "results": [
+    {
+      "index": 0,
+      "relevance_score": 0.9824
+    },
+    {
+      "index": 1,
+      "relevance_score": 0.1217
+    }
+  ]
+}
+```
+
+Results are ordered by the deployed model's relevance calculation. Use `index` to map each score back to the original `documents` array.
 
 ### 1. Store configuration outside your source code
 
@@ -176,6 +344,28 @@ The `/v1/models` response is the authoritative list for the key making the reque
 curl --noproxy '*' --fail-with-body \
   -H "Authorization: Bearer ${AICC_API_KEY}" \
   "${AICC_BASE_URL}/models"
+```
+
+Example JSON response:
+
+```json
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "Pega-Chat",
+      "object": "model",
+      "created": 1796108645,
+      "owned_by": "pegaai"
+    },
+    {
+      "id": "Pega-Coding",
+      "object": "model",
+      "created": 1796108645,
+      "owned_by": "pegaai"
+    }
+  ]
+}
 ```
 
 On a remote client, remove `--noproxy '*'` if it is not needed for your network. Copy an `id` from the response into `AICC_MODEL`.
@@ -317,6 +507,8 @@ Protect that backend with your application's authentication, authorization, rate
 
 ## Security
 
+The bundled AICC best-practice guide prohibits uploading identity credentials, financial data, medical privacy data, company secrets, proprietary source code, biometric source data, or children's personal data, recordings, or images. Redact or pseudonymize data first, confirm that its use is authorized, and follow the organization's retention and information-security policies.
+
 The proxy listens on `127.0.0.1:4714` and `10.176.2.139:4714` over HTTP. **API keys, prompts, and responses travel unencrypted across the network.** Use the LAN listener only where company policy explicitly permits it; use HTTPS for confidentiality.
 
 Like the MCP reference, the proxy checks `Host` and `Origin`, but has no client IP allowlist. Those headers are not authentication and can be forged. Restrict access using approved firewall rules and configure HTTPS as described below. The proxy host and its administrators can see API keys and prompts. NGINX access logging is disabled, but error logs or other infrastructure can still contain request details; review log handling and retention. Never log authorization headers or request bodies. This proxy relies on AICC to authenticate each request; it does not authenticate clients independently or enforce per-user quotas.
@@ -406,6 +598,41 @@ curl --noproxy '*' --fail-with-body \
 unset AICC_API_KEY
 ```
 
+Example JSON response:
+
+```json
+{
+  "online": [
+    {
+      "id": 437,
+      "model_id": "vllm-sr/d3-flash",
+      "name": "d3-flash",
+      "aliases": [
+        "Pega-Decision"
+      ],
+      "description": null,
+      "status": "online",
+      "health_status": "running",
+      "api_endpoint": "https://aicc-gateway.pegatroncorp.com/decision/v1",
+      "version": "1.0.0",
+      "model_type": "decision",
+      "is_public": true,
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "family": "qwen"
+    }
+  ]
+}
+```
+
+AICC may return additional records and operational fields. Treat this response as availability metadata, not as authorization to use every listed model.
+
 The key is still visible to privileged processes and may briefly appear in the `curl` process arguments. Run these tests only on a trusted host. A `401` or `403` can be returned by AICC for an invalid key or insufficient model access. The status snapshots do not guarantee that an alias is accepted or currently available.
 
 For an existing installation, apply the model-status `location` block with the update procedure above, preserving any server-specific settings. The first-install script deliberately refuses existing installations.
@@ -418,7 +645,25 @@ After deploying the configuration, check the listener from the Windows device wi
 curl.exe --noproxy 10.176.2.139 -i http://10.176.2.139:4714/not-allowed
 ```
 
-An HTTP 404 means the tunnel rejected the unconfigured path; connection errors indicate routing, firewall or listener problems. A 403 can indicate a rejected `Host` or `Origin`. The LAN base URL is `http://10.176.2.139:4714/v1`, but do not send keys over it unless plaintext traffic is permitted. If this device's address or routing changes, follow your network policy; the proxy itself has no IP allowlist.
+An HTTP 404 means the tunnel rejected the unconfigured path; connection errors indicate routing, firewall or listener problems. A 403 can indicate a rejected `Host` or `Origin`.
+
+To verify that an approved route is reaching AICC, send an intentionally invalid, non-secret token to a documented operation with an intentionally small invalid body:
+
+```powershell
+curl.exe --noproxy 10.176.2.139 -sS -o NUL `
+  -w "%{http_code}`n" `
+  -X POST `
+  -H "Authorization: Bearer definitely-invalid-test-token" `
+  -H "Content-Type: application/json" `
+  --data "{}" `
+  http://10.176.2.139:4714/image/v1/images/generations
+```
+
+An HTTP `401` from AICC proves that the updated route reached the upstream authentication layer. A local-style empty `404` means the route was not matched or the deployed configuration has not reloaded. A `404` from an exact documented operation can also be upstream behavior, so compare the same anonymous request directly with AICC or repeat it with a valid key and payload before diagnosing the tunnel.
+
+Use the real examples earlier in this document for end-to-end authenticated tests. A `2xx` confirms the operation; `400`, `401`, `403`, `415`, or `422` can still confirm forwarding while identifying a payload, key, permission, or media-type problem. Test `/ocr/v1/chat/completions`, `/image/v1/images/generations`, and `/asr/v1/audio/transcriptions`; do not test those services by POSTing `{}` to their base paths.
+
+The LAN PegaAI base URL is `http://10.176.2.139:4714/v1`, but do not send keys over it unless plaintext traffic is permitted. If this device's address or routing changes, follow your network policy; the proxy itself has no IP allowlist.
 
 ## Enable HTTPS for remote clients
 
